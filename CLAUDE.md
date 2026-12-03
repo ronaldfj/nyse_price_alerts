@@ -51,6 +51,7 @@ analyze_alerts_history.py ← Análisis de performance en vivo
 | `advanced_analytics.py` | Métricas cuantitativas | — | Monte Carlo, drawdown, rolling Sharpe |
 | `analyze_alerts_history.py` | Análisis diario en vivo | — | Genera recomendaciones automáticas |
 | `compare_playbooks.py` | Comparación de playbooks | — | Fase B — benchmark por tipo de señal |
+| `walkforward.py` | Validación OOS / walk-forward | — | Holdout 2010–2023 + null de entradas aleatorias + WFO. Gate obligatorio antes de producción (§7) |
 | `market_context_stocks.json` | Ajuste manual de mercado | — | Score adjustment global + hard blocks por símbolo |
 | `stock_state.json` | Cooldown por símbolo | — | Timestamps Unix, persistido en repo |
 | `alerts_history.csv` | Log de trades en vivo | — | Schema idéntico a backtest_trades.csv |
@@ -134,6 +135,8 @@ analyze_alerts_history.py ← Análisis de performance en vivo
 **Deuda técnica conocida:**
 - `alert.py` tiene ~1969 líneas — candidato a refactoring modular (scoring, filters, tracker como módulos separados).
 - No hay multi-timeframe (solo daily). El README documenta esto como próximo paso.
+- `backtest.compute_rs()` indexa SPY por **posición** (`iloc[i-1]`): solo es correcto si símbolo y SPY tienen las mismas fechas. No afecta el backtest de 3 años (todos tienen historia completa) pero sí historia larga con IPOs recientes; `walkforward.py` lo corrige alineando SPY al índice del símbolo.
+- Los defaults de `backtest.py` NO coinciden con producción (`BREAKOUT_VOL_HARD_GATE` 0 vs 1.5, `BREAKOUT_RSI_MAX` 76 vs 75, `CONFLUENCE_BONUS` 0.5 vs 0.8, `FINAL_RS_MIN_BY_GROUP` sin Industrial/Energy). `walkforward.py` lee el env de `stocks-alert.yml`; correr `backtest.py` a mano sin ese env da otro sistema.
 
 ---
 
@@ -232,7 +235,25 @@ Max hold:            20 barras (TRACKER_MAX_BARS_OPEN)
 
 ---
 
-## 6. Performance Actual (v2.13 — Backtest 3 años, esquema señal al cierre, corrida 2026-11-24)
+## 6. Performance Actual
+
+### ⚠️ Validación fuera de muestra (walk-forward, 2026-12-03) — SIN EDGE ROBUSTO
+
+`python walkforward.py` → `backtest_output/walkforward/report.md`. Mismo motor que backtest.py, params de producción, histórico 2010–2026, R neto de costos. El harness reproduce el backtest oficial en la ventana de calibración (n=139, +0.377R bruto vs +0.364R).
+
+| Periodo (params v2.13 congelados) | n | R neto | IC95 bootstrap |
+|---|---|---|---|
+| **Holdout 2010 → 2023-11-24** (nunca usado para calibrar) | 723 | **+0.049** | [-0.058, +0.157] |
+| Calibración 2023-11-25 → 2026-07-09 | 124 | +0.400 | [+0.130, +0.673] |
+| Vivo/post 2026-07-10 | 15 | -0.218 | — |
+
+- **Señal vs entradas aleatorias** (mismo símbolo y año, mismo riesgo en ATR y R:R, time-stop 20): en el holdout la estrategia rinde **-0.190R menos** que entrar al azar (IC95 [-0.30, -0.08]). El universo (elegido en 2026, survivorship) da +0.29R a cualquier entrada larga; la señal breakout selecciona PEOR que el azar. En calibración+vivo +0.20R (p=0.07, no significativo).
+- Años negativos en el holdout: 2011, 2014, 2015, 2016, 2018, 2022. El backtest de 3 años cubre un régimen favorable.
+- Walk-forward reoptimizando MIN_SCORE×MIN_RR cada año (train 3a → test 1a): +0.111R (n=657, DD -43R) vs +0.090R congelado. El grid entero da +0.09 a +0.12R → los umbrales no son el problema; la señal sí.
+- **Conclusión:** el +0.36R del backtest de 3 años es mayormente in-sample. No operar con capital real; el bot queda en modo papel hasta que una versión nueva pase el gate de §7.
+- Limitaciones: universo con survivorship (infla el holdout a favor de la estrategia); breadth con menos ETFs antes de 2015/2018; ajuste manual de `market_context_stocks.json` no reproducible.
+
+### Backtest 3 años (v2.13, esquema señal al cierre, corrida 2026-11-24) — in-sample, ver arriba
 
 | Métrica | Valor |
 |---|---|
@@ -244,7 +265,7 @@ Max hold:            20 barras (TRACKER_MAX_BARS_OPEN)
 | Confluencia=5: WR | 0%, -0.462R (n=4) ← evitar (chasing) |
 | Confluencia=2 | 0.246R (n=25) |
 | Edge 1ra vs 2da mitad (cronológico) | +0.09R → +0.58R — sin degradación |
-| Vivo desde 2026-07-10 | -0.256R (n=19) — `LIVE_EVAL_START` en el workflow |
+| Vivo desde 2026-07-10 | -0.214R (n=20, al 2026-12-02) — `LIVE_EVAL_START` en el workflow |
 
 **v2.13 — cambios vs v2.12:** cooldowns/earnings/post-stop medidos desde la fecha de la señal (la alerta sale esa noche); post-stop sin +1 día (el tracker detecta el stop la misma noche). Earnings en vivo revisa varias fechas (`get_earnings_dates(limit=8)`), no solo la "próxima": con limit=1 la señal del mismo día del reporte pasaba (GS 07-14, MA 07-30, XOM 10-30, los 3 en -1R). Paridad con las alertas históricas: 15/20 con status idéntico 15/15; las 5 restantes son las que v2.13 bloquea (3 por earnings del mismo día, 1 corr guard, 1 cooldown) — las alertas viejas se generaron con el esquema intradía.
 
@@ -274,7 +295,7 @@ Ante cualquier requerimiento de cambio, aplicar este orden:
 1. **Diagnóstico:** ¿El cambio afecta Nivel 1 (matemático), Nivel 2 (arquitectura) o Nivel 3 (software)?
 2. **Riesgo estadístico:** ¿El cambio puede introducir look-ahead bias, overfitting, o reducir el universo de validación por debajo de 30 trades?
 3. **Propuesta técnica:** Vectorizada por defecto. Si requiere bucle, justificar.
-4. **Validación:** El cambio debe pasar por backtest antes de ir a producción en alert.py.
+4. **Validación:** El cambio debe pasar por backtest **y por `walkforward.py`** antes de ir a producción en alert.py. Gate: en el holdout (< 2023-11-25) la estrategia debe superar al null de entradas aleatorias con P(dif≤0) < 0.05 y R neto > 0. Mejorar solo la ventana de 3 años no cuenta: es la muestra de calibración.
 5. **Código:** Añadir a `signals.py` si es indicador; a `alert.py` si es lógica de scoring/filtros.
 
 **Advertencias automáticas que siempre emito:**

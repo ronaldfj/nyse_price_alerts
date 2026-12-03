@@ -3,3 +3,4 @@ venv/
 .codebase-memory/
 crypto_inspector.py
 docs/
+.wf_cache/
