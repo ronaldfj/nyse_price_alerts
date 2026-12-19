@@ -246,6 +246,13 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 STATE_FILE = os.getenv("STOCK_STATE_FILE", "stock_state.json")
 ALERTS_HISTORY_FILE = os.getenv("ALERTS_HISTORY_FILE", "alerts_history.csv")
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
+# primary (cron principal / manual) | backup (crons de respaldo): en backup el resumen de
+# Telegram solo se envia si hay algo nuevo (ver summary_decision). Lo pasa el workflow.
+CRON_MODE = os.getenv("CRON_MODE", "primary").strip().lower()
+# Clave en stock_state.json con los errores operativos ya reportados por fecha de vela.
+# Nunca coincide con un simbolo, asi que el cooldown (state.get(symbol)) no la ve.
+OPS_REPORTED_KEY = "_ops_reported"
+OPS_REPORTED_KEEP = 10
 
 MIN_SCORE = float(os.getenv("MIN_SCORE", "5.8"))
 MIN_RR = float(os.getenv("MIN_RR", "1.6"))
@@ -1741,6 +1748,44 @@ def _near_miss_labels(sig: StockSignal) -> list[str]:
     return out or ["otro"]
 
 
+# ── Resumen de Telegram en crons de respaldo ─────────────────────────────────
+_TRACKER_CHANGE_KEYS = ("hit_target", "hit_stop", "expired", "cancelled")
+
+
+def summary_decision(
+    cron_mode: str,
+    alerts: int,
+    tracker_stats: dict,
+    ops_errors: list[str],
+    already_reported: list[str],
+) -> tuple[bool, str, list[str]]:
+    """Decide si se envia el resumen de Telegram. Funcion pura (testeable en seco).
+    primary: siempre. backup: solo si hubo alertas nuevas, cambios de estado del tracker
+    (target/stop/time-stop/cancelada al Open) o errores operativos no reportados antes
+    para la misma fecha de vela. Retorna (enviar, motivo, errores_nuevos)."""
+    new_errors = sorted(set(ops_errors) - set(already_reported))
+    if cron_mode != "backup":
+        return True, f"modo {cron_mode}", new_errors
+    if alerts > 0:
+        return True, f"{alerts} alerta(s) nueva(s)", new_errors
+    changes = {k: tracker_stats.get(k, 0) for k in _TRACKER_CHANGE_KEYS if tracker_stats.get(k, 0)}
+    if changes:
+        return True, f"cambios de estado del tracker {changes}", new_errors
+    if new_errors:
+        return True, f"errores operativos nuevos {new_errors}", new_errors
+    return False, "backup sin alertas, sin cambios de estado y sin errores nuevos", new_errors
+
+
+def _record_reported_errors(state: dict, candle_date: str, errors: list[str]) -> None:
+    reported = state.get(OPS_REPORTED_KEY)
+    if not isinstance(reported, dict):
+        reported = {}
+    reported[candle_date] = sorted(set(reported.get(candle_date, [])) | set(errors))
+    for old in sorted(reported)[:-OPS_REPORTED_KEEP]:
+        del reported[old]
+    state[OPS_REPORTED_KEY] = reported
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main() -> None:
     log.info(
@@ -1800,10 +1845,12 @@ def main() -> None:
         and len(closed_bars(spy_df)) < len(spy_df)
         and (now_ny.hour, now_ny.minute) >= (9, 30)
     )
+    ref_candle = now_ny.date().isoformat()  # fallback si SPY no esta disponible
     if spy_df is not None and len(closed_bars(spy_df)) > 0:
+        ref_candle = _bar_date_ny(closed_bars(spy_df).index[-1]).isoformat()
         log.info(
             "Ultima vela cerrada (SPY, referencia de la corrida): %s | ultima vela descargada: %s",
-            _bar_date_ny(closed_bars(spy_df).index[-1]), _bar_date_ny(spy_df.index[-1]),
+            ref_candle, _bar_date_ny(spy_df.index[-1]),
         )
     scan_symbols = STOCKS
     if session_in_progress and not FORCE_SCAN_DURING_SESSION:
@@ -1823,6 +1870,8 @@ def main() -> None:
     funnel_any: Counter = Counter()
     funnel_only: Counter = Counter()
     near_miss: Counter = Counter()
+    no_data_symbols: list[str] = []
+    error_symbols: list[str] = []
 
     for symbol in scan_symbols:
         last_alert_state = float(state.get(symbol, 0) or 0)
@@ -1841,6 +1890,7 @@ def main() -> None:
 
             if sig is None:
                 stats["no_data"] += 1
+                no_data_symbols.append(symbol)
                 log.warning("%s: sin datos suficientes", symbol)
                 continue
 
@@ -1875,6 +1925,7 @@ def main() -> None:
                 )
 
         except Exception as exc:
+            error_symbols.append(symbol)
             log.error("%s: excepcion — %s", symbol, exc, exc_info=True)
 
     # ========================================================================
@@ -1965,12 +2016,42 @@ def main() -> None:
         dict(funnel_only.most_common()), dict(near_miss.most_common()),
     )
 
-    if not DRY_RUN:
+    # Errores operativos de la corrida (firmas estables para deduplicar por vela).
+    ops_errors: list[str] = []
+    if vix is None:
+        ops_errors.append("vix_no_disponible")
+    if spy_df is None:
+        ops_errors.append("spy_no_disponible")
+    ops_errors += [f"earnings:{s}" for s in sorted(EARNINGS_FAILURES)]
+    ops_errors += [f"sin_datos:{s}" for s in no_data_symbols]
+    ops_errors += [f"excepcion:{s}" for s in error_symbols]
+    ops_errors += [f"telegram:{s}" for s in telegram_failures]
+    reported_map = state.get(OPS_REPORTED_KEY)
+    already_reported = reported_map.get(ref_candle, []) if isinstance(reported_map, dict) else []
+    send_summary, summary_reason, new_errors = summary_decision(
+        CRON_MODE, stats["alerts"], tracker_stats, ops_errors, already_reported,
+    )
+    log.info(
+        "Resumen Telegram [CRON_MODE=%s, vela=%s]: %s — %s%s",
+        CRON_MODE, ref_candle, "ENVIAR" if send_summary else "OMITIDO", summary_reason,
+        " (DRY_RUN: no se envia nada)" if DRY_RUN else "",
+    )
+
+    if send_summary and not DRY_RUN:
         # FIX: antes, VIX no disponible / fallas de earnings / entregas fallidas de
         # Telegram solo quedaban en el log de GitHub Actions (que nadie revisa
         # reactivamente). Un fallo de VIX en particular desactiva silenciosamente el
         # circuit breaker de panico de mercado para toda la corrida — ahora se hace
         # visible en el mismo resumen que el operador SI lee (Telegram).
+        tracker_changes = {k: tracker_stats.get(k, 0) for k in _TRACKER_CHANGE_KEYS if tracker_stats.get(k, 0)}
+        tracker_summary = (
+            "📈 Tracker: " + " | ".join(f"{k}={v}" for k, v in tracker_changes.items()) + "\n"
+            if tracker_changes else ""
+        )
+        error_summary = (
+            f"❌ Excepciones: {', '.join(error_symbols)}\n" if error_symbols else ""
+        )
+        mode_header = " (respaldo)" if CRON_MODE == "backup" else ""
         vix_summary = f"📉 VIX: {vix:.1f}\n" if vix is not None else "⚠️ VIX NO DISPONIBLE — hard block de panico desactivado esta corrida\n"
         breadth_summary = f"🌐 Breadth: {breadth_pct:.1f}%\n" if breadth_pct is not None else ""
         earnings_summary = (
@@ -1981,8 +2062,8 @@ def main() -> None:
             f"⚠️ Alertas NO entregadas a Telegram ({len(telegram_failures)}): {', '.join(telegram_failures)}\n"
             if telegram_failures else ""
         )
-        send_telegram(
-            f"📋 *Resumen escaneo bolsa v2.6*\n\n"
+        delivered_summary = send_telegram(
+            f"📋 *Resumen escaneo bolsa v2.6*{mode_header}\n\n"
             f"{vix_summary}"
             f"{breadth_summary}"
             f"✅ Alertas enviadas: {stats['alerts']}\n"
@@ -1992,9 +2073,15 @@ def main() -> None:
             f"⚠️ Bloqueadas: {stats['blocked']}\n"
             f"💤 En cooldown: {stats['cooldown']}\n"
             f"❌ Sin datos: {stats['no_data']}\n"
+            f"{tracker_summary}"
+            f"{error_summary}"
             f"{earnings_summary}"
             f"{telegram_fail_summary}"
         )
+        # Solo si el resumen llego: un error no entregado se reintenta en el proximo backup.
+        if delivered_summary and ops_errors:
+            _record_reported_errors(state, ref_candle, ops_errors)
+            save_state(state)
 
 
 if __name__ == "__main__":

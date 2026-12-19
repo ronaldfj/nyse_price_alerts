@@ -64,6 +64,9 @@ jobs:
 
       - name: Ejecutar scanner
         env:
+          # backup = crons de respaldo (UTC); primary = cron principal y workflow_dispatch.
+          # En backup, alert.py omite el resumen de Telegram si no hay nada nuevo.
+          CRON_MODE: ${{ (github.event_name == 'schedule' && (github.event.schedule == '0 2 * * 2-6' || github.event.schedule == '0 8 * * 2-6')) && 'backup' || 'primary' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MARKET_CONTEXT_FILE: market_context_stocks.json
