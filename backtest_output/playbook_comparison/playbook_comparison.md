@@ -9,27 +9,27 @@
 
 | playbook   |   n |   win_rate_pct |   expectancy |   expectancy_with_costs |   max_drawdown_pct |   mc_worst_drawdown |   mc_prob_profit_pct |   rolling_sharpe_avg |   edge_degradation |
 |:-----------|----:|---------------:|-------------:|------------------------:|-------------------:|--------------------:|---------------------:|---------------------:|-------------------:|
-| all        | 139 |           48.2 |        0.364 |                   0.321 |             -14.36 |              -15.09 |                 99.6 |                0.207 |               0.49 |
-| breakout   | 139 |           48.2 |        0.364 |                   0.321 |             -14.36 |              -15.09 |                 99.6 |                0.207 |               0.49 |
-| pullback   |   0 |          nan   |      nan     |                 nan     |             nan    |              nan    |                nan   |              nan     |             nan    |
-| hybrid     |   0 |          nan   |      nan     |                 nan     |             nan    |              nan    |                nan   |              nan     |             nan    |
+| all        | 131 |          46.56 |        0.284 |                   0.241 |             -14.36 |               -16.6 |                98.35 |                0.189 |              0.574 |
+| breakout   | 131 |          46.56 |        0.284 |                   0.241 |             -14.36 |               -16.6 |                98.35 |                0.189 |              0.574 |
+| pullback   |   0 |         nan    |      nan     |                 nan     |             nan    |               nan   |               nan    |              nan     |            nan     |
+| hybrid     |   0 |         nan    |      nan     |                 nan     |             nan    |               nan   |               nan    |              nan     |            nan     |
 
 ## Distribucion de R
 
-| playbook   |   n |   median_r |   std_r |    skew |   min_r |   p05_r |   p95_r |   max_r |
-|:-----------|----:|-----------:|--------:|--------:|--------:|--------:|--------:|--------:|
-| all        | 139 |     -0.184 |   1.573 |   0.388 |  -4.124 |  -1.094 |   2.933 |    4.67 |
-| breakout   | 139 |     -0.184 |   1.573 |   0.388 |  -4.124 |  -1.094 |   2.933 |    4.67 |
-| pullback   |   0 |    nan     | nan     | nan     | nan     | nan     | nan     |  nan    |
-| hybrid     |   0 |    nan     | nan     | nan     | nan     | nan     | nan     |  nan    |
+| playbook   |   n |   median_r |   std_r |   skew |   min_r |   p05_r |   p95_r |   max_r |
+|:-----------|----:|-----------:|--------:|-------:|--------:|--------:|--------:|--------:|
+| all        | 131 |     -0.252 |   1.519 |   0.35 |  -4.124 |  -1.119 |   2.754 |   4.272 |
+| breakout   | 131 |     -0.252 |   1.519 |   0.35 |  -4.124 |  -1.119 |   2.754 |   4.272 |
+| pullback   |   0 |    nan     | nan     | nan    | nan     | nan     | nan     | nan     |
+| hybrid     |   0 |    nan     | nan     | nan    | nan     | nan     | nan     | nan     |
 
 ## Equity Curve + Monte Carlo
 
 | playbook   |   final_capital |   total_return_pct |   mc_median_capital |   mc_p05_capital |   mc_p95_capital |   mc_median_drawdown |   mc_max_consec_losses_p95 |
 |:-----------|----------------:|-------------------:|--------------------:|-----------------:|-----------------:|---------------------:|---------------------------:|
-| all        |           16285 |              62.85 |             16120.2 |          12077.6 |          21955.9 |                -8.63 |                         10 |
-| breakout   |           16285 |              62.85 |             16120.2 |          12077.6 |          21955.9 |                -8.63 |                         10 |
-| pullback   |             nan |             nan    |               nan   |            nan   |            nan   |               nan    |                        nan |
-| hybrid     |             nan |             nan    |               nan   |            nan   |            nan   |               nan    |                        nan |
+| all        |         14284.1 |              42.84 |             14131.4 |          10743.1 |          18583.5 |                -9.18 |                         11 |
+| breakout   |         14284.1 |              42.84 |             14131.4 |          10743.1 |          18583.5 |                -9.18 |                         11 |
+| pullback   |           nan   |             nan    |               nan   |            nan   |            nan   |               nan    |                        nan |
+| hybrid     |           nan   |             nan    |               nan   |            nan   |            nan   |               nan    |                        nan |
 
 ## Veredicto comparativo
