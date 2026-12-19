@@ -8,6 +8,15 @@ on:
     # ET del dia siguiente es valida.
     - cron: "30 16,19 * * 1-5"
       timezone: "America/New_York"
+    # Respaldo fuera de sesion (UTC puro, sin depender de `timezone`): GitHub retrasa o
+    # descarta schedules y una corrida que cae dentro de 09:30-16:15 ET no escanea, asi
+    # que la vela de ese dia se perdia (12-01, 12-02, 12-14). Ambos horarios caen fuera
+    # de sesion con EST y con EDT:
+    #   02:00 UTC = 21:00 EST / 22:00 EDT (noche de la vela)  -> mar-sab UTC = velas lun-vie
+    #   08:00 UTC = 03:00 EST / 04:00 EDT (madrugada siguiente) -> mar-sab UTC
+    # Idempotencia: alert.py no re-alerta ni re-escribe el CSV para ticker + fecha de vela.
+    - cron: "0 2 * * 2-6"
+    - cron: "0 8 * * 2-6"
   workflow_dispatch:
 
 permissions:

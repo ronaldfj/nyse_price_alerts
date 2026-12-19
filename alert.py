@@ -122,6 +122,7 @@ import logging
 import math
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -811,6 +812,10 @@ def append_alert_history(sig: StockSignal, vix: Optional[float]) -> None:
     if any((r.get("setup_hash") or "") == setup_hash for r in rows):
         log.info("🛡️ Histórico: setup ya existe, no se vuelve a guardar (%s %s)", sig.symbol, sig.signal_type)
         return
+    if has_symbol_candle_alert(sig.symbol, sig.trigger_candle_utc, rows):
+        log.info("🛡️ Histórico: %s ya tiene fila para la vela %s, no se vuelve a guardar",
+                 sig.symbol, _candle_date_ny(sig.trigger_candle_utc))
+        return
 
     rows.append(row)
     save_alert_history_rows(rows)
@@ -819,6 +824,31 @@ def append_alert_history(sig: StockSignal, vix: Optional[float]) -> None:
 def has_exact_duplicate(sig: StockSignal, rows: list[dict[str, str]]) -> bool:
     setup_hash = build_setup_hash(sig)
     return any((row.get("setup_hash") or "") == setup_hash for row in rows)
+
+
+def _candle_date_ny(trigger_candle_utc: str) -> Optional["datetime.date"]:
+    """Fecha de sesion (NY) de un trigger_candle_utc ISO. None si no parsea."""
+    dt = _parse_iso_datetime(trigger_candle_utc or "")
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(MARKET_TZ).date()
+
+
+def has_symbol_candle_alert(symbol: str, trigger_candle_utc: str, rows: list[dict[str, str]]) -> bool:
+    """Idempotencia por ticker + fecha de vela cerrada. A diferencia de setup_hash (que
+    incluye precio/stop/target), no cambia si yfinance revisa el cierre entre corridas:
+    los crons de respaldo pueden evaluar la misma vela varias veces y solo la primera
+    alerta cuenta (cualquier status, incluido cancelled)."""
+    candle = _candle_date_ny(trigger_candle_utc)
+    if candle is None:
+        return False
+    return any(
+        (row.get("symbol") or "").strip() == symbol
+        and _candle_date_ny((row.get("trigger_candle_utc") or "").strip()) == candle
+        for row in rows
+    )
 
 
 def recent_history_timestamp(symbol: str, rows: list[dict[str, str]]) -> float:
@@ -881,6 +911,8 @@ def should_suppress_by_history(sig: StockSignal, rows: list[dict[str, str]], now
     """
     if has_exact_duplicate(sig, rows):
         return True, "setup_hash ya existe en historico"
+    if has_symbol_candle_alert(sig.symbol, sig.trigger_candle_utc, rows):
+        return True, f"ya alertado para la vela {_candle_date_ny(sig.trigger_candle_utc)}"
     if not HISTORY_COOLDOWN_FALLBACK:
         return False, ""
 
@@ -1656,8 +1688,66 @@ def format_reject_log(sig: StockSignal) -> str:
     return "Sin score suficiente"
 
 
+# ── Diagnostico FUNNEL (solo logging, no altera decisiones) ──────────────────
+# Prefijos EXACTOS de los mensajes de sig.blocked (scoring.evaluate_core y
+# evaluate_stock). Si se cambia el texto de un bloqueo, actualizar aca; lo que no
+# matchee se cuenta como "otro" y se loguea para detectarlo.
+_FUNNEL: list[tuple[str, str]] = [
+    ("VIX=", "vix_panico"),
+    ("Breadth pobre", "breadth"),
+    ("Supertrend bajista (ST=", "st_bear"),            # ADX>=umbral o RS<0 (ver sufijo)
+    ("Precio sobreextendido", "ext>30"),
+    ("RSI extremo", "rsi>80"),
+    ("Tendencia sin fuerza suficiente", "adx<15"),
+    ("Dirección bajista", "di_bear"),
+    ("Volumen insuficiente para breakout", "vol<gate"),
+    ("Confluencia insuficiente", "conf<2"),
+    ("Riesgo inválido", "stop_invalido"),
+    ("Target inválido", "tp_invalido"),
+    ("Adaptive RR insuficiente", "adapt_rr"),
+    ("Earnings en ", "earnings"),
+    ("Sin Open valido posible", "open_range"),
+    ("Bloqueo manual", "manual"),
+]
+
+
+def _funnel_labels(blocked: list[str]) -> set[str]:
+    labels: set[str] = set()
+    for msg in blocked:
+        lab = next((lab for prefix, lab in _FUNNEL if msg.startswith(prefix)), None)
+        if lab is None:
+            log.warning("FUNNEL: bloqueo sin categoria: %s", msg)
+            lab = "otro"
+        labels.add(lab)
+    return labels
+
+
+def _near_miss_labels(sig: StockSignal) -> list[str]:
+    """Que condicion de scoring.passes_final_filters fallo (sig sin bloqueos)."""
+    out = []
+    if REQUIRE_PLAYBOOK and sig.signal_type != "breakout":
+        out.append("no_breakout")
+    if sig.score < MIN_SCORE:
+        out.append("score<min")
+    if sig.rr < MIN_RR:
+        out.append("rr<min")
+    if not ALERT_ETFS and sig.symbol in INDEX_ETFS:
+        out.append("etf_indice")
+    if sig.symbol in SECTOR_ETFS:
+        if sig.rs20 < ETF_RS_FLOOR:
+            out.append("rs<min")
+    elif sig.symbol not in INDEX_ETFS and sig.rs20 < FINAL_RS_MIN_BY_GROUP.get(sig.group, FINAL_RS_MIN):
+        out.append("rs<min")
+    return out or ["otro"]
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main() -> None:
+    log.info(
+        "Inicio corrida: %s (%s UTC)",
+        datetime.now(timezone.utc).astimezone(MARKET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+    )
     state = load_state()
     context = load_market_context()
     now = time.time()
@@ -1710,6 +1800,11 @@ def main() -> None:
         and len(closed_bars(spy_df)) < len(spy_df)
         and (now_ny.hour, now_ny.minute) >= (9, 30)
     )
+    if spy_df is not None and len(closed_bars(spy_df)) > 0:
+        log.info(
+            "Ultima vela cerrada (SPY, referencia de la corrida): %s | ultima vela descargada: %s",
+            _bar_date_ny(closed_bars(spy_df).index[-1]), _bar_date_ny(spy_df.index[-1]),
+        )
     scan_symbols = STOCKS
     if session_in_progress and not FORCE_SCAN_DURING_SESSION:
         log.warning(
@@ -1725,6 +1820,9 @@ def main() -> None:
     # FASE 1: Recolectar candidatos validos (sin alertar todavia)
     # ========================================================================
     candidates: list[StockSignal] = []
+    funnel_any: Counter = Counter()
+    funnel_only: Counter = Counter()
+    near_miss: Counter = Counter()
 
     for symbol in scan_symbols:
         last_alert_state = float(state.get(symbol, 0) or 0)
@@ -1748,6 +1846,10 @@ def main() -> None:
 
             if sig.blocked:
                 stats["blocked"] += 1
+                hits = _funnel_labels(sig.blocked)
+                funnel_any.update(hits)
+                if len(hits) == 1:
+                    funnel_only.update(hits)
                 log.info(
                     "%s: score=%.1f | RR=%.2f | r/s/t=%.1f/%.1f/%.1f | BLOQUEADO | %s",
                     sig.symbol, sig.score, sig.rr, sig.regime_score, sig.setup_score,
@@ -1765,6 +1867,7 @@ def main() -> None:
                 candidates.append(sig)
             else:
                 stats["no_signal"] += 1
+                near_miss.update(_near_miss_labels(sig))
                 log.info(
                     "%s: score=%.1f | RR=%.2f | r/s/t=%.1f/%.1f/%.1f | sin senal | %s",
                     sig.symbol, sig.score, sig.rr, sig.regime_score, sig.setup_score,
@@ -1855,6 +1958,11 @@ def main() -> None:
         "Duplicadas:%s | Sin senal:%s | CorrGuard:%s | Alertas:%s",
         stats["scanned"], stats["cooldown"], stats["no_data"], stats["blocked"],
         stats["duplicate"], stats["no_signal"], stats["corr_guard"], stats["alerts"],
+    )
+    log.info(
+        "FUNNEL | bloqueados=%s | afecta=%s | unico_motivo=%s | near_miss=%s",
+        stats["blocked"], dict(funnel_any.most_common()),
+        dict(funnel_only.most_common()), dict(near_miss.most_common()),
     )
 
     if not DRY_RUN:
